@@ -1,19 +1,25 @@
 using Grpc.Core;
+using MTGArchitect.AI.Service.Tools;
 using MTGArchitect.RAG.Data.Repositories;
 using MTGArchitect.RAG.Data.Services;
 using OpenAI.Chat;
-using System.ClientModel.Primitives;
 using System.Text;
 using System.Text.Json;
 
 namespace MTGArchitect.AI.Service.Services;
 
 public class MindServiceHandler(
-    ChatClient chatClient,
+    IChatAgent chatAgent,
     IConfiguration configuration,
     ICardSearchService cardSearchService,
     ICardEmbeddingRepository cardEmbeddingRepository) : MindService.MindServiceBase
 {
+    private static readonly ChatCompletionOptions ToolOptions = new()
+    {
+        Tools = { CardSearchToolDefinition.SearchCards },
+        ToolChoice = ChatToolChoice.CreateAutoChoice()
+    };
+
     public override async Task Chat(
         ChatRequest request,
         IServerStreamWriter<ChatResponseStream> responseStream,
@@ -24,8 +30,7 @@ public class MindServiceHandler(
         // 1. Main system prompt with format substitution
         var systemPromptTemplate = configuration["AiService:SystemPrompt"] ?? string.Empty;
         var format = string.IsNullOrEmpty(request.Format) ? "Custom" : request.Format;
-        var systemPrompt = systemPromptTemplate.Replace("{{format}}", format);
-        messages.Add(new SystemChatMessage(systemPrompt));
+        messages.Add(new SystemChatMessage(systemPromptTemplate.Replace("{{format}}", format)));
 
         // 2. Deck context — batch-fetch embeddings by ScryfallId for enriched card lines
         if (request.DeckCards.Count > 0)
@@ -64,7 +69,7 @@ public class MindServiceHandler(
             messages.Add(new SystemChatMessage($"The user is playing the following deck:\n{sb}"));
         }
 
-        // 2.5. RAG: inject relevant cards found from the database
+        // 3. RAG: inject relevant cards found from the database
         var ragCards = await cardSearchService.GetSimilarCardsAsync(request.Prompt, limit: 5, context.CancellationToken);
         if (ragCards.Count > 0)
         {
@@ -75,58 +80,92 @@ public class MindServiceHandler(
                 $"they are NOT necessarily in the user's current deck:\n{cardContext}"));
         }
 
-        // 3. Conversation history
+        // 4. Conversation history
         foreach (var turn in request.History)
         {
             messages.Add(new UserChatMessage(turn.UserPrompt));
             messages.Add(new AssistantChatMessage(turn.Answer));
         }
 
-        // 4. Current prompt
+        // 5. Current prompt
         messages.Add(new UserChatMessage(request.Prompt));
 
-        await foreach (var update in chatClient.CompleteChatStreamingAsync(messages, cancellationToken: context.CancellationToken))
+        // 6. Tool-calling loop — continues until the model signals Stop
+        while (true)
         {
-            // Thinking tokens — DeepSeek-R1 returns them in reasoning_content (non-standard field)
-            var reasoningChunk = ExtractReasoningContent(update);
-            if (!string.IsNullOrEmpty(reasoningChunk))
-            {
-                await responseStream.WriteAsync(new ChatResponseStream
-                {
-                    ReasoningChunk = reasoningChunk
-                });
-            }
+            ToolCallAgentChunk? pendingToolCall = null;
 
-            // Standard answer tokens
-            foreach (var part in update.ContentUpdate)
+            await foreach (var chunk in chatAgent.StreamAsync(messages, ToolOptions, context.CancellationToken))
             {
-                if (!string.IsNullOrEmpty(part.Text))
+                switch (chunk)
                 {
-                    await responseStream.WriteAsync(new ChatResponseStream
-                    {
-                        AnswerChunk = part.Text
-                    });
+                    case ReasoningAgentChunk r:
+                        await responseStream.WriteAsync(new ChatResponseStream { ReasoningChunk = r.Text });
+                        break;
+
+                    case TextAgentChunk t:
+                        await responseStream.WriteAsync(new ChatResponseStream { AnswerChunk = t.Text });
+                        break;
+
+                    case ToolCallAgentChunk tc:
+                        pendingToolCall = tc;
+                        break;
+
+                    case DoneAgentChunk done when done.Reason != ChatFinishReason.ToolCalls:
+                        return;
                 }
             }
+
+            if (pendingToolCall is null)
+                return;
+
+            await ExecuteToolCallAsync(pendingToolCall, messages, responseStream, context.CancellationToken);
         }
     }
 
-    // reasoning_content is a DeepSeek-specific non-standard field — not exposed by the OpenAI SDK
-    // We parse it from the raw JSON of each streaming update
-    private static string? ExtractReasoningContent(StreamingChatCompletionUpdate update)
+    private async Task ExecuteToolCallAsync(
+        ToolCallAgentChunk toolCall,
+        List<ChatMessage> messages,
+        IServerStreamWriter<ChatResponseStream> responseStream,
+        CancellationToken ct)
+    {
+        var query = ExtractQuery(toolCall.ArgumentsJson);
+
+        await responseStream.WriteAsync(new ChatResponseStream
+        {
+            ReasoningChunk = $"[search_cards: \"{query}\"]"
+        });
+
+        var results = await cardSearchService.GetSimilarCardsAsync(query, ct: ct);
+        var cardNames = results.Select(c => c.Name).ToList();
+
+        await responseStream.WriteAsync(new ChatResponseStream
+        {
+            ReasoningChunk = $"→ {string.Join(", ", cardNames.DefaultIfEmpty("no results"))}"
+        });
+
+        // Append the assistant tool call + tool result to the conversation
+        var assistantMsg = new AssistantChatMessage(string.Empty);
+        assistantMsg.ToolCalls.Add(ChatToolCall.CreateFunctionToolCall(
+            toolCall.Id, toolCall.Name, BinaryData.FromString(toolCall.ArgumentsJson)));
+        messages.Add(assistantMsg);
+
+        var resultText = cardNames.Count > 0
+            ? string.Join("\n", results.Select(c => $"- **{c.Name}** ({c.TypeLine}): {c.OracleText}"))
+            : "No cards found.";
+
+        messages.Add(new ToolChatMessage(toolCall.Id, resultText));
+    }
+
+    private static string ExtractQuery(string argumentsJson)
     {
         try
         {
-            var raw = ModelReaderWriter.Write(update, ModelReaderWriterOptions.Json);
-            using var doc = JsonDocument.Parse(raw.ToMemory());
-            if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
-            {
-                var delta = choices[0].GetProperty("delta");
-                if (delta.TryGetProperty("reasoning_content", out var rc))
-                    return rc.GetString();
-            }
+            using var doc = JsonDocument.Parse(argumentsJson);
+            if (doc.RootElement.TryGetProperty("query", out var q))
+                return q.GetString() ?? string.Empty;
         }
-        catch { /* non-fatal — skip reasoning on parse error */ }
-        return null;
+        catch { /* non-fatal */ }
+        return argumentsJson;
     }
 }

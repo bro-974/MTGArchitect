@@ -23,6 +23,7 @@ var openAIClient = new OpenAIClient(
     new OpenAIClientOptions { Endpoint = new Uri(lmStudioUri) });
 
 builder.Services.AddSingleton(openAIClient.GetChatClient("deepseek-r1"));
+builder.Services.AddSingleton<IChatAgent, OpenAIChatAgent>();
 
 var ragConnectionString = builder.Configuration.GetConnectionString("ragdb")
     ?? throw new InvalidOperationException("Connection string 'ragdb' is missing.");

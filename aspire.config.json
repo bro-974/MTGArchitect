@@ -1,0 +1,5 @@
+{
+    "appHost": {
+        "path": "back\\MTGArchitectServices.AppHost\\MTGArchitect.AppHost.csproj"
+    }
+}

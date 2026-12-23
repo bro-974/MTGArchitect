@@ -15,5 +15,9 @@
       "Bash(Sort-Object)",
       "Read(//c/Repository/bro974/MCP-Blueprint/**)"
     ]
-  }
+  },
+  "enabledMcpjsonServers": [
+    "angular-cli"
+  ],
+  "enableAllProjectMcpServers": true
 }

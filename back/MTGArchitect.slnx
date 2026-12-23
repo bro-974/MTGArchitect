@@ -31,6 +31,7 @@
     <Project Path="MTGArchitect.RAG.Data.Tests/MTGArchitect.RAG.Data.Tests.csproj" />
     <Project Path="MTGArchitect.Scryfall.Service.Tests/MTGArchitect.Scryfall.Service.Tests.csproj" Id="b54fca13-497b-42c6-a9c2-d2806b194bd5" />
     <Project Path="MTGArchitectServices.ApiService.Tests/MTGArchitectServices.ApiService.Tests.csproj" />
+    <Project Path="MTGArchitect.AI.Service.Tests/MTGArchitect.AI.Service.Tests.csproj" />
   </Folder>
   <Project Path="MTGArchitect.Data/MTGArchitect.Data.csproj" />
   <Project Path="MTGArchitectServices.AppHost/MTGArchitect.AppHost.csproj" />
